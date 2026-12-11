@@ -239,6 +239,13 @@ def _safe_id(value: Any, label: str) -> str:
     return value
 
 
+def _safe_ref(value: Any, label: str) -> str:
+    if (not isinstance(value, str) or not value.strip() or len(value) > 256 or
+        any(ord(char) < 32 for char in value)):
+        raise CodecError(label + " must be a non-empty printable reference")
+    return value.strip()
+
+
 def _proxy_path(value: str, base: Path) -> Path:
     candidate = (base / value).resolve()
     if candidate.suffix.casefold() != ".l":
@@ -308,7 +315,7 @@ def _parse_proxy(path: Path) -> dict[str, Any]:
 
 def _consent_fields(proxy: dict[str, Any]) -> dict[str, Any]:
     consent = proxy["consent"]
-    user_id = _safe_id(_required(consent, "userid"), "UserID")
+    user_id = _safe_ref(_required(consent, "userid"), "UserID")
     connection_id = _safe_id(_required(consent, "connectionid"), "ConnectionID")
     granted = _required(consent, "granted")
     scopes = _required(consent, "scope")
@@ -347,11 +354,25 @@ def _record_fields(record: dict[str, Any]) -> dict[str, Any]:
         "connectionid": _safe_id(_required(record, "connectionid"), "ConnectionID"),
         "source": _safe_id(_required(record, "sourcedevice"), "SourceDevice"),
         "target": _safe_id(_required(record, "targetdevice"), "TargetDevice"),
-        "userid": _safe_id(_required(record, "userid"), "UserID"),
+        "userid": _safe_ref(_required(record, "userid"), "UserID"),
         "granted": _required(record, "granted"),
         "scope": _required(record, "scope"),
         "expiresat": _parse_expiry(_required(record, "expiresat")),
     }
+
+
+def _assert_consent_matches_record(consent: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
+    record = _record_fields(raw)
+    scopes = record["scope"]
+    if not isinstance(scopes, list) or any(not isinstance(item, str) for item in scopes):
+        raise CodecError("Established connection has invalid Scope")
+    if (record["connectionid"] != consent["connectionid"] or
+        record["userid"] != consent["userid"] or
+        record["granted"] is not True or
+        sorted(set(scopes)) != consent["scope"] or
+        record["expiresat"] != consent["expiry"]):
+        raise CodecError("Consent changed after connection; reconnect with fresh consent")
+    return record
 
 
 def _connection_records(proxy: dict[str, Any]) -> list[dict[str, Any]]:
@@ -521,8 +542,12 @@ def command_send(args: argparse.Namespace) -> None:
     target = _peer_profile(source)
     consent = _active_consent(source, {"tick.send"})
     connection_id = consent["connectionid"]
-    _require_connection(source, connection_id, source["device"], target["device"], consent["userid"])
-    _require_connection(target, connection_id, source["device"], target["device"], consent["userid"])
+    source_record = _require_connection(
+        source, connection_id, source["device"], target["device"], consent["userid"])
+    target_record = _require_connection(
+        target, connection_id, source["device"], target["device"], consent["userid"])
+    _assert_consent_matches_record(consent, source_record)
+    _assert_consent_matches_record(consent, target_record)
     if not target["device_authorized"]:
         raise CodecError("Target device authorization is false")
     active_command = source["tick"]["l"] == 1 and source["tick"]["m"] == 1
@@ -559,7 +584,7 @@ def command_receive(args: argparse.Namespace) -> None:
             connection_id = _safe_id(_required(delivery, "connectionid"), "ConnectionID")
             source = _safe_id(_required(delivery, "sourcedevice"), "SourceDevice")
             destination = _safe_id(_required(delivery, "targetdevice"), "TargetDevice")
-            user_id = _safe_id(_required(delivery, "userid"), "UserID")
+            user_id = _safe_ref(_required(delivery, "userid"), "UserID")
             if destination != target["device"]:
                 raise CodecError("Delivery target does not match this device")
             if delivery.get("granted") is not True:
@@ -570,8 +595,14 @@ def command_receive(args: argparse.Namespace) -> None:
             expiry = _parse_expiry(_required(delivery, "expiresat"))
             if expiry <= _now():
                 raise CodecError("Consent has expired")
-            _require_connection(target, connection_id, source, destination, user_id)
-            if delivery.get("l") not in (0, 1) or delivery.get("m") not in (0, 1):
+            raw_connection = _require_connection(target, connection_id, source, destination, user_id)
+            connection = _record_fields(raw_connection)
+            if (not isinstance(scopes, list) or any(not isinstance(item, str) for item in scopes) or
+                sorted(set(scopes)) != sorted(set(connection["scope"])) or
+                expiry != connection["expiresat"]):
+                raise CodecError("Delivery consent does not match established connection")
+            if (delivery.get("l") not in (0, 1) or isinstance(delivery.get("l"), bool) or
+                delivery.get("m") not in (0, 1) or isinstance(delivery.get("m"), bool)):
                 raise CodecError("Delivery L and M must each be 0 or 1")
             active = delivery["l"] == 1 and delivery["m"] == 1
             if active and "device.command" not in scopes:
@@ -592,19 +623,28 @@ def command_receive(args: argparse.Namespace) -> None:
 def command_revoke(args: argparse.Namespace) -> None:
     source = _parse_proxy(Path(args.path).resolve())
     target = _peer_profile(source)
-    consent = _consent_fields(source)
-    connection_id = consent["connectionid"]
-    if not connection_id:
-        raise CodecError("ConnectionID is required to revoke")
+    raw_consent = source["consent"]
+    connection_id = args.connection_id or raw_consent.get("connectionid")
+    connection_id = _safe_id(connection_id, "ConnectionID")
+    user_id = raw_consent.get("userid")
+    if isinstance(user_id, str) and user_id.strip():
+        user_id = _safe_ref(user_id, "UserID")
+    else:
+        user_id = "unknown"
+        for raw_record in _connection_records(source):
+            record = _record_fields(raw_record)
+            if record["connectionid"] == connection_id:
+                user_id = record["userid"]
+                break
     revoke = _block("REVOKE", {
         "ConnectionID": connection_id,
-        "UserReference": consent["userid"],
+        "UserReference": user_id,
         "Timestamp": _timestamp(),
     })
     _append(source["path"], revoke)
     _append(target["path"], revoke)
-    _audit(source["path"], "REVOKE", connection_id, consent["userid"], "REVOKED")
-    _audit(target["path"], "REVOKE", connection_id, consent["userid"], "REVOKED")
+    _audit(source["path"], "REVOKE", connection_id, user_id, "REVOKED")
+    _audit(target["path"], "REVOKE", connection_id, user_id, "REVOKED")
     print("Revoked " + connection_id + "; later sends and receives are blocked")
 
 
@@ -629,6 +669,8 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         subcommand = sub.add_parser(name, help=help_text)
         subcommand.add_argument("path", help="source or receiving .l proxy file")
+        if name == "revoke":
+            subcommand.add_argument("--connection-id", help="connection to revoke if ConsentInput was cleared")
         subcommand.set_defaults(run=handler)
 
     return parser
